@@ -1,0 +1,256 @@
+// Garantías de identidad y cargas independientes del evaluador recursivo
+// original. No imprimir árboles grandes ni reevaluar cada nodo por separado.
+use super.domchecks.Transfer;
+use ui.dom;
+use ui.dom.{Document, Node};
+use ui.selector;
+use ui.selector.{Selector, SelectorList, Pseudo};
+
+fn Invalid(d: view Document, n: view Node, s: view Selector, group: view SelectorList) {
+    AssertEq(dom.IsValid(d, n), false);
+    AssertEq(selector.Matches(d, n, s), false);
+    AssertEq(selector.MatchesAny(d, n, group), false);
+    AssertEq(selector.FindAll(d, n, s).IsEmpty(), true);
+    AssertEq(selector.FindAllAny(d, n, group).IsEmpty(), true);
+}
+
+fn AfterDrop(s: view Selector) -> List<Node> {
+    let d = dom.ParseHtml("<section><i></i></section>");
+    return selector.FindAll(d, dom.Root(d), s);
+}
+
+fn RetainBranch() -> Result<Selector, I64> {
+    let outer = selector.CompileList("#ignored, section > i::before, .other").Selectors.OrErr(1)?;
+    return selector.At(outer, 1).OrErr(1);
+}
+
+fn RetainArgument() -> Result<SelectorList, I64> {
+    let outer = selector.Compile("section:has(section > i,body i)").OrErr(1)?;
+    let step = selector.StepAt(outer, 0).OrErr(1)?;
+    match selector.PseudoAt(step, 0) {
+        Some(Pseudo.Has(group)) => {
+            return Ok(group);
+        },
+        _ => {
+            return Err(1);
+        }
+    }
+}
+
+fn Ownership() -> Result<(), I64> {
+    let all = selector.Compile("*").OrErr(1)?;
+    let any = selector.CompileList("*, :not(.missing)").Selectors.OrErr(1)?;
+    let saved = AfterDrop(all);
+    AssertEq(saved.Len(), 2);
+    let source = "<body><section id='a'><i id='x'></i><i id='y'></i></section></body>";
+    let initial = dom.ParseHtml(source);
+    let root = dom.Root(initial);
+    let a = dom.ElementById(initial, "a").OrErr(1)?;
+    let x = dom.ElementById(initial, "x").OrErr(1)?;
+    let y = dom.ElementById(initial, "y").OrErr(1)?;
+    var d = Transfer(move initial);
+    let other = dom.ParseHtml(source);
+    let foreign = dom.ElementById(other, "x").OrErr(1)?;
+    AssertEq(dom.StyleNodeId(other, foreign), dom.StyleNodeId(d, x));
+    Invalid(d, foreign, all, any);
+    Invalid(d, dom.Root(other), all, any);
+    for n in saved {
+        Invalid(d, n, all, any);
+    }
+    let s = RetainBranch()?;
+    let group = RetainArgument()?;
+    let inner = selector.At(group, 1).OrErr(1)?;
+    let original = selector.Compile("section:has(section > i,body i)").OrErr(1)?;
+    let version = dom.Version(d);
+    let id = dom.Attribute(d, x, "id").OrErr(1)?;
+    let old = selector.FindAllAny(d, a, group);
+    AssertEq(old == [x, y], true);
+    for i in 0..<3 {
+        AssertEq(selector.Matches(d, a, original), false);
+        AssertEq(selector.Matches(d, x, s), true);
+        AssertEq(selector.MatchesAny(d, y, group), true);
+        AssertEq(selector.FindAll(d, y, inner) == [y], true);
+        AssertEq(selector.FindAll(d, a, s) == old, true);
+        AssertEq(selector.FindAllAny(d, root, group) == old, true);
+        AssertEq(selector.Matches(other, foreign, s), true);
+        AssertEq(dom.Parent(d, a) == dom.Body(d), true);
+        AssertEq(dom.ChildCount(d, a), 2);
+        AssertEq(dom.Child(d, a, 0) == Some(x), true);
+        AssertEq(dom.IndexInParent(d, y), Some(1));
+        AssertEq(dom.Attribute(d, x, "id").OrErr(1)?.Value, "x");
+        AssertEq(dom.AttributeCount(d, x), 1);
+        AssertEq(dom.State(d, x), Some(U32(0)));
+        AssertEq(dom.Version(d), version);
+        AssertEq(selector.Info(s).Element == selector.PseudoElement.Before, true);
+        AssertEq(selector.Info(original).Source.OrErr(1)?.Value, "section:has(section > i,body i)");
+        AssertEq(selector.Count(group), 2);
+        AssertEq(selector.StepCount(inner), 2);
+    }
+    let active = selector.Compile("#x:hover:first-child").OrErr(1)?;
+    AssertEq(selector.Matches(d, x, active), false);
+    dom.SetState(edit d, x, selector.StateHover).OrErr(1)?;
+    AssertEq(selector.Matches(d, x, active), true);
+    dom.AppendChild(edit d, a, x).OrErr(1)?;
+    AssertEq(selector.Matches(d, x, active), false);
+    AssertEq(selector.FindAllAny(d, a, group) == [y, x], true);
+    AssertEq(old == [x, y], true);
+    dom.SetAttribute(edit d, x, "id", "changed").OrErr(1)?;
+    AssertEq(id.Value, "x");
+    dom.RemoveChild(edit d, a, x).OrErr(1)?;
+    AssertEq(selector.Matches(d, x, all), true);
+    AssertEq(selector.MatchesAny(d, x, group), false);
+    AssertEq(selector.FindAll(d, root, s) == [y], true);
+    AssertEq(dom.Version(d), version);
+    dom.ReplaceHtml(edit d, source);
+    Invalid(d, root, all, any);
+    Invalid(d, a, all, any);
+    for n in old {
+        Invalid(d, n, all, any);
+    }
+    AssertEq(selector.FindAllAny(d, dom.Root(d), group).Len(), 2);
+    AssertEq(id.Value, "x");
+    return Ok(());
+}
+
+fn Add(d: edit Document, parent: view Node, tag: view String) -> Result<Node, I64> {
+    let node = dom.CreateElement(edit d, tag);
+    dom.AppendChild(edit d, parent, node).OrErr(1)?;
+    return Ok(node);
+}
+
+fn Search(d: view Document, source: view String) -> Result<List<Node>, I64> {
+    let s = selector.Compile(source).OrErr(1)?;
+    return Ok(selector.FindAll(d, dom.Root(d), s));
+}
+
+fn Chain(size: view I64) -> Result<(), I64> {
+    var d = dom.NewDocument();
+    var parent = dom.Root(d);
+    var nodes: List<Node> = [];
+    for i in 0..<size {
+        parent = Add(edit d, parent, "a")?;
+        edit nodes.Push(parent);
+    }
+    Add(edit d, parent, "b")?;
+    AssertEq(Search(d, "a:has(b)")? == nodes, true);
+    edit nodes.Pop();
+    AssertEq(Search(d, "a:has(a > b)")? == nodes, true);
+    for source in ["a:has(.missing)", ".missing b", ".missing a a a a a a b", "a:has(.missing a a a a b)"] {
+        AssertEq(Search(d, source)?.IsEmpty(), true);
+    }
+    return Ok(());
+}
+
+fn Siblings(d: view Document, nodes: view List<Node>, offset: view I64) -> Result<(), I64> {
+    let adjacent = Search(d, "i + i")?;
+    let general = Search(d, "i:first-child ~ i")?;
+    let even = Search(d, "i:nth-child(even)")?;
+    let first = Search(d, "i:first-of-type")?;
+    AssertEq(adjacent.Len(), nodes.Len() - 1);
+    AssertEq(general.Len(), nodes.Len() - 1);
+    AssertEq(even.Len(), nodes.Len() / 2);
+    AssertEq(first == [nodes[offset]], true);
+    for i in 1..<nodes.Len() {
+        let expected = nodes[(i + offset) % nodes.Len()];
+        AssertEq(adjacent[i - 1] == expected and general[i - 1] == expected, true);
+        if i % 2 == 1 {
+            AssertEq(even[i / 2] == expected, true);
+        }
+    }
+    return Ok(());
+}
+
+fn Wide(size: view I64) -> Result<(), I64> {
+    var d = dom.NewDocument();
+    let root = dom.Root(d);
+    let p = Add(edit d, root, "p")?;
+    var nodes: List<Node> = [];
+    for i in 0..<size {
+        edit nodes.Push(Add(edit d, p, "i")?);
+        let gap = if i % 2 == 0 then dom.CreateText(edit d, " ") else dom.CreateComment(edit d, "x");
+        dom.AppendChild(edit d, p, gap).OrErr(1)?;
+    }
+    Siblings(d, nodes, 0)?;
+    dom.AppendChild(edit d, p, nodes[0]).OrErr(1)?;
+    Siblings(d, nodes, 1)?;
+    d = dom.NewDocument();
+    let second = dom.Root(d);
+    edit nodes.Clear();
+    for i in 0..<size {
+        edit nodes.Push(Add(edit d, second, "tag{i}")?);
+    }
+    AssertEq(Search(d, ":first-of-type")? == nodes, true);
+    return Ok(());
+}
+
+fn Nested(size: view I64) -> Result<(), I64> {
+    let d = dom.ParseHtml("<a id='top'><b id='end'></b></a>");
+    let top = dom.ElementById(d, "top").OrErr(1)?;
+    let end = dom.ElementById(d, "end").OrErr(1)?;
+    let close = ")".Repeat(size);
+    let positive = ":is(".Repeat(size);
+    AssertEq(Search(d, "{positive}#end{close}")? == [end], true);
+    AssertEq(Search(d, "{positive}.missing{close}")?.IsEmpty(), true);
+    let negate = ":not(".Repeat(size);
+    AssertEq(Search(d, "{negate}#top{close}")? == [top], true);
+    AssertEq(Search(d, "{negate}.missing{close}")?.IsEmpty(), true);
+    let has = ":has(".Repeat(size);
+    AssertEq(Search(d, "{has}#end{close}")?.IsEmpty(), true);
+    let lateral = ":has(#end,".Repeat(size);
+    AssertEq(Search(d, "{lateral}.missing{close}")? == [top], true);
+    let chain = "a > ".Repeat(size - 1);
+    AssertEq(Search(d, "{chain}b")?.IsEmpty(), true);
+    let repeated = "#end,".Repeat(size - 1);
+    let group = selector.CompileList("{repeated}#end").Selectors.OrErr(1)?;
+    AssertEq(selector.Count(group), size);
+    AssertEq(selector.MatchesAny(d, top, group), false);
+    AssertEq(selector.MatchesAny(d, end, group), true);
+    AssertEq(selector.FindAllAny(d, dom.Root(d), group) == [end], true);
+    let retained = selector.At(group, size - 1).OrErr(1)?;
+    AssertEq(selector.FindAll(d, dom.Root(d), retained) == [end], true);
+    return Ok(());
+}
+
+fn Mixed(size: view I64) -> Result<(), I64> {
+    var d = dom.NewDocument();
+    let root = dom.Root(d);
+    var expected: List<Node> = [];
+    for i in 0..<size {
+        edit expected.Push(Add(edit d, root, "i")?);
+    }
+    let prefix = ":is(.missing,".Repeat(size);
+    let close = ")".Repeat(size);
+    AssertEq(Search(d, "{prefix}i{close}")? == expected, true);
+    return Ok(());
+}
+
+fn LongValue() -> Result<(), I64> {
+    var d = dom.NewDocument();
+    let root = dom.Root(d);
+    let n = Add(edit d, root, "i")?;
+    let value = "a".Repeat(200000);
+    let pattern = "a".Repeat(100000);
+    dom.SetAttribute(edit d, n, "data-x", "{value}b").OrErr(1)?;
+    for flag in ["", " i"] {
+        let last = if flag.IsEmpty() then "b" else "B";
+        let yes = selector.Compile("[data-x*='{pattern}{last}'{flag}]").OrErr(1)?;
+        let no = selector.Compile("[data-x*='{pattern}c'{flag}]").OrErr(1)?;
+        AssertEq(selector.Matches(d, n, yes), true);
+        AssertEq(selector.Matches(d, n, no), false);
+        AssertEq(selector.FindAll(d, root, yes) == [n], true);
+        AssertEq(selector.FindAll(d, root, no).IsEmpty(), true);
+    }
+    return Ok(());
+}
+
+pub fn Run(stress: view Bool) -> Result<(), I64> with unrestricted {
+    Ownership()?;
+    if stress {
+        Chain(10000)?;
+        Wide(10000)?;
+        Nested(10000)?;
+        Mixed(512)?;
+        LongValue()?;
+    }
+    return Ok(());
+}

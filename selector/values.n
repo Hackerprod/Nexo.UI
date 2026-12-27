@@ -1,0 +1,147 @@
+// Comparaciones de atributos directamente sobre los bytes UTF-8.
+use package.dom;
+use super.{Attribute, CaseMode, Operator};
+use super.tokens.{Lower, Space};
+
+fn Fold(attr: view Attribute) -> Bool {
+    return attr.CaseMode == CaseMode.AsciiInsensitive or (attr.CaseMode == CaseMode.DefaultHtml and attr.HtmlDefaultAsciiInsensitive);
+}
+
+fn Equal(a: view U8, b: view U8, fold: view Bool) -> Bool {
+    return a == b or (fold and Lower(a) == Lower(b));
+}
+
+// El llamador ha comprobado que cabe el operando completo desde start.
+fn At(s: view String, start: view I64, pattern: view String, fold: view Bool) -> Bool {
+    for i in 0..<pattern.ByteLen() {
+        if not Equal(s.ByteAt(start + i), pattern.ByteAt(i), fold) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn Includes(s: view String, pattern: view String, fold: view Bool) -> Bool {
+    if pattern.IsEmpty() {
+        return false;
+    }
+    for i in 0..<pattern.ByteLen() {
+        if Space(pattern.ByteAt(i)) {
+            return false;
+        }
+    }
+    var i = 0;
+    while i < s.ByteLen() {
+        while i < s.ByteLen() and Space(s.ByteAt(i)) {
+            i += 1;
+        }
+        let start = i;
+        while i < s.ByteLen() and not Space(s.ByteAt(i)) {
+            i += 1;
+        }
+        if i - start == pattern.ByteLen() and At(s, start, pattern, fold) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// KMP. Mantener la longitud del mayor prefijo que también es sufijo.
+// Cada retroceso consume como mínimo un avance previo.
+fn Extend(pattern: view String, fold: view Bool, fallback: view List<I64>, length: view I64, byte: view U8) -> I64 {
+    var k = length;
+    while k > 0 and not Equal(pattern.ByteAt(k), byte, fold) {
+        k = fallback[k - 1];
+    }
+    return if Equal(pattern.ByteAt(k), byte, fold) then k + 1 else 0;
+}
+
+pub fn Prepare(attr: view Attribute) -> List<I64> with no_io {
+    var fallback: List<I64> = [];
+    if attr.Operator == Operator.Contains {
+        match attr.Value {
+            Some(pattern) => {
+                let size = pattern.Value.ByteLen();
+                if size > 16 {
+                    let fold = Fold(attr);
+                    edit fallback.Reserve(size);
+                    edit fallback.Push(0);
+                    for i in 1..<size {
+                        let k = Extend(pattern.Value, fold, fallback, fallback[i - 1], pattern.Value.ByteAt(i));
+                        edit fallback.Push(k);
+                    }
+                }
+            },
+            None => {}
+        }
+    }
+    return move fallback;
+}
+
+fn Contains(s: view String, pattern: view String, fold: view Bool, fallback: view List<I64>) -> Bool {
+    if fallback.IsEmpty() {
+        for i in 0..=(s.ByteLen() - pattern.ByteLen()) {
+            if At(s, i, pattern, fold) {
+                return true;
+            }
+        }
+        return false;
+    }
+    var k = 0;
+    for i in 0..<s.ByteLen() {
+        k = Extend(pattern, fold, fallback, k, s.ByteAt(i));
+        if k == pattern.ByteLen() {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn Compare(s: view String, op: view Operator, pattern: view String, fold: view Bool, fallback: view List<I64>) -> Bool {
+    let length = s.ByteLen();
+    let size = pattern.ByteLen();
+    if size > length {
+        return false;
+    }
+    return match op {
+        Operator.Exists => {
+            value: true;
+        },
+        Operator.Equals => {
+            value: length == size and At(s, 0, pattern, fold);
+        },
+        Operator.Includes => {
+            value: Includes(s, pattern, fold);
+        },
+        Operator.DashMatch => {
+            value: (length == size or s.ByteAt(size) == 45) and At(s, 0, pattern, fold);
+        },
+        Operator.Prefix => {
+            value: size > 0 and At(s, 0, pattern, fold);
+        },
+        Operator.Suffix => {
+            value: size > 0 and At(s, length - size, pattern, fold);
+        },
+        Operator.Contains => {
+            value: size > 0 and Contains(s, pattern, fold, fallback);
+        }
+    };
+}
+
+pub fn Accept(d: view dom.Document, n: view dom.Node, attr: view Attribute, fallback: view List<I64>) -> Bool with no_alloc, no_io {
+    return match dom.Attribute(d, n, attr.Name.Value) {
+        None => {
+            value: false;
+        },
+        Some(actual) => {
+            value: match attr.Value {
+                None => {
+                    value: attr.Operator == Operator.Exists;
+                },
+                Some(pattern) => {
+                    value: Compare(actual.Value, attr.Operator, pattern.Value, Fold(attr), fallback);
+                }
+            };
+        }
+    };
+}

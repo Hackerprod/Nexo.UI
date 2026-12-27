@@ -9,6 +9,8 @@ mod htmlcases;
 mod htmlchecks;
 mod selectorcases;
 mod selectorchecks;
+mod matchcases;
+mod matchchecks;
 use std.cli;
 
 fn Main() -> Result<(), I64> {
@@ -28,5 +30,8 @@ fn Main() -> Result<(), I64> {
     htmlcases.Run()?;
     Print("@selectors");
     selectorchecks.Run(cli.Get(0) == Some("--stress"))?;
-    return selectorcases.Run();
+    selectorcases.Run()?;
+    Print("@matches");
+    matchchecks.Run(cli.Get(0) == Some("--stress"))?;
+    return matchcases.Run();
 }

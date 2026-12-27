@@ -19,7 +19,7 @@ fn Reference(d: view Document, target: view Option<Node>) -> String {
     };
 }
 
-fn Arity(op: view String) -> I64 {
+pub fn Arity(op: view String) -> I64 with no_io {
     return match op {
         "new" => {
             value: 0;
@@ -39,7 +39,7 @@ fn Arity(op: view String) -> I64 {
     };
 }
 
-fn Execute(d: edit Document, nodes: edit List<Node>, limit: edit I64, fields: view List<String>) -> Result<(), I64> {
+pub fn Execute(d: edit Document, nodes: edit List<Node>, limit: edit I64, fields: view List<String>) -> Result<(), I64> with no_io {
     let op = fields[1];
     if op == "new" {
         d = dom.NewDocument();

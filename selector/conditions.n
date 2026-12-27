@@ -1,0 +1,150 @@
+use package.dom;
+use super.data.{Compound, Term};
+use super.tree.Row;
+use super.values;
+
+// Los dos coeficientes son enteros de 32 bits ampliados por el compilador
+// CSS. Para B negativo la suma de los dos residuos tampoco desborda I64.
+fn Nth(p: view I64, a: view I64, b: view I64) -> Bool with no_alloc, no_io {
+    if p <= 0 {
+        return false;
+    }
+    if a == 0 {
+        return p == b;
+    }
+    if a < 0 {
+        return p <= b and (b - p) % (-a) == 0;
+    }
+    if b >= 0 {
+        return p >= b and (p - b) % a == 0;
+    }
+    return (p % a + (-b) % a) % a == 0;
+}
+
+fn Local(term: view Term, state: view U32, row: view Row) -> Bool {
+    return match term {
+        Term.Required(bits) => {
+            value: state.BitAnd(bits) == bits;
+        },
+        Term.Forbidden(bits) => {
+            value: state.BitAnd(bits) == 0;
+        },
+        Term.Root => {
+            value: row.Root;
+        },
+        Term.Empty => {
+            value: row.Empty;
+        },
+        Term.FirstChild => {
+            value: row.Ordinal == 1;
+        },
+        Term.FirstOfType => {
+            value: row.FirstOfType;
+        },
+        Term.LastChild => {
+            value: row.Last;
+        },
+        Term.OnlyChild => {
+            value: row.Parent >= 0 and row.Ordinal == 1 and row.Last;
+        },
+        Term.NthChild(a, b) => {
+            value: Nth(row.Ordinal, a, b);
+        },
+        Term.Logical(_, _) => {
+            // La instrucción de la función lógica filtra su propia columna.
+            value: true;
+        }
+    };
+}
+
+fn Identity(d: view dom.Document, row: view Row, c: view Compound) -> Bool with no_alloc, no_io {
+    if row.Kind != dom.Kind.Element {
+        return false;
+    }
+    if c.TypeName.IsSome() and dom.TagName(d, row.Node) != c.TypeName {
+        return false;
+    }
+    if not c.Ids.IsEmpty() {
+        let found = dom.Attribute(d, row.Node, "id");
+        for id in c.Ids {
+            if found != Some(id) {
+                return false;
+            }
+        }
+    }
+    for name in c.Classes {
+        if not dom.HasClass(d, row.Node, name.Value) {
+            return false;
+        }
+    }
+    if not c.Pseudos.IsEmpty() {
+        let state = dom.State(d, row.Node).Or(0);
+        for term in c.Pseudos {
+            if not Local(term, state, row) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn Simple(c: view Compound) -> Bool with no_alloc, no_io {
+    for term in c.Pseudos {
+        match term {
+            Term.Required(_) or Term.Forbidden(_) => {},
+            _ => {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn Point(d: view dom.Document, row: view Row, c: view Compound) -> Bool with no_io {
+    if not Identity(d, row, c) {
+        return false;
+    }
+    for attr in c.Attributes {
+        if not values.Accept(d, row.Node, attr, values.Prepare(attr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn Fill(d: view dom.Document, rows: view List<Row>, c: view Compound, out: edit List<I64>) with no_io {
+    for i in 0..<rows.Len() {
+        out[i] = if Identity(d, rows[i], c) then rows[i].Depth else -1;
+    }
+    // A lo sumo una tabla de prefijos viva y una preparación por operando.
+    for attr in c.Attributes {
+        let table = values.Prepare(attr);
+        for i in 0..<rows.Len() {
+            if out[i] >= 0 and not values.Accept(d, rows[i].Node, attr, table) {
+                out[i] = -1;
+            }
+        }
+    }
+}
+
+fn CheckPositions(a: view I64, b: view I64, expected: view List<Bool>) {
+    let positions = [0, 1, 2147483647, 2147483648, 9223372036854775807];
+    for i in 0..<positions.Len() {
+        AssertEq(Nth(positions[i], a, b), expected[i]);
+    }
+}
+
+// Resultados obtenidos por división exacta de p - b con enteros arbitrarios.
+fn TestMatchOrdinals() {
+    CheckPositions(0, 0, [false, false, false, false, false]);
+    CheckPositions(0, 1, [false, true, false, false, false]);
+    CheckPositions(0, 2147483647, [false, false, true, false, false]);
+    CheckPositions(1, -2147483648, [false, true, true, true, true]);
+    CheckPositions(-2147483648, 2147483647, [false, false, true, false, false]);
+    CheckPositions(-2147483648, -2147483648, [false, false, false, false, false]);
+    CheckPositions(2147483647, -2147483648, [false, false, false, false, false]);
+    CheckPositions(2147483647, -2147483646, [false, true, false, true, true]);
+    CheckPositions(2, -2147483648, [false, false, false, true, false]);
+    CheckPositions(3, -2147483648, [false, true, true, false, true]);
+    CheckPositions(-2, 2147483647, [false, true, true, false, false]);
+}

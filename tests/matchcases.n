@@ -1,0 +1,173 @@
+// El catálogo numera los nodos por creación. La proyección inicial del HTML
+// publica su topología una vez. Las ediciones posteriores conservan el número.
+use super.codec.Decode;
+use super.domcases.Type;
+use super.htmlcases;
+use std.console;
+use std.map;
+use std.parse;
+use ui.dom;
+use ui.dom.{Document, Node};
+use ui.selector;
+use ui.selector.{Selector, SelectorList};
+
+fn Project(d: view Document, nodes: edit List<Node>, limit: view I64, line: view String) -> Result<(), I64> {
+    var stack = [dom.Root(d)];
+    var description = "";
+    while not stack.IsEmpty() {
+        let n = (edit stack.Pop()).OrErr(1)?;
+        AssertEq(dom.StyleNodeId(d, n), Some(nodes.Len()));
+        edit nodes.Push(n);
+        let parent = match dom.Parent(d, n) {
+            Some(p) => {
+                value: dom.StyleNodeId(d, p).OrErr(1)?;
+            },
+            None => {
+                value: -1;
+            }
+        };
+        let kind = Type(dom.NodeKind(d, n).OrErr(1)?);
+        edit description.Append(" {kind} {parent}");
+        var i = dom.ChildCount(d, n);
+        AssertEq(nodes.Len() + stack.Len() + i <= limit, true);
+        while i > 0 {
+            i -= 1;
+            edit stack.Push(dom.Child(d, n, i).OrErr(1)?);
+        }
+    }
+    Print("{line} {nodes.Len()}{description}");
+    return Ok(());
+}
+
+struct Rule {
+    mode: String;
+    single: Option<Selector>;
+    list: Option<SelectorList>;
+}
+
+fn Flag(b: view Bool) -> String {
+    return if b then "1" else "0";
+}
+
+fn Compile(line: view String, mode: view String, source: view String) -> Result<Rule, I64> {
+    var rule = Rule(mode, None, None);
+    var flag = "-";
+    if mode == "single" {
+        rule.single = selector.Compile(source);
+    } else if mode == "strict" {
+        rule.list = selector.CompileStrictProfile(source);
+    } else if mode == "list" or mode == "prelude" {
+        let result = if mode == "list" then selector.CompileList(source) else selector.CompilePrelude(source);
+        flag = Flag(result.Discarded);
+        rule.list = result.Selectors;
+    } else {
+        return Err(1);
+    }
+    let ok = rule.single.IsSome() or rule.list.IsSome();
+    let count = match rule.list {
+        Some(group) => {
+            value: selector.Count(group);
+        },
+        None => {
+            value: if ok then 1 else 0;
+        }
+    };
+    Print("{line} {Flag(ok)} {flag} {count}");
+    return Ok(move rule);
+}
+
+fn Write(d: view Document, id: view String, kind: view String, hit: view Bool, result: view List<Node>) -> Result<(), I64> {
+    var row = "{id} {kind} {Flag(hit)} {result.Len()}";
+    for n in result {
+        AssertEq(dom.IsValid(d, n) and dom.NodeKind(d, n) == Some(dom.Kind.Element), true);
+        edit row.Append(" {dom.StyleNodeId(d, n).OrErr(1)?}");
+    }
+    Print(row);
+    return Ok(());
+}
+
+fn Branch(d: view Document, id: view String, index: view I64, n: view Node, root: view Node, s: view Selector) -> Result<(), I64> {
+    let hit = selector.Matches(d, n, s);
+    return Write(d, id, "branch {index}", hit, selector.FindAll(d, root, s));
+}
+
+fn Query(d: view Document, nodes: view List<Node>, rule: view Rule, f: view List<String>, line: view String) -> Result<(), I64> {
+    let n = nodes.Get(parse.I64(f[2])?).OrErr(1)?;
+    let root = nodes.Get(parse.I64(f[3])?).OrErr(1)?;
+    if rule.mode == "single" {
+        let s = rule.single.OrErr(1)?;
+        Print("{line} single 1");
+        return Branch(d, f[0], 0, n, root, s);
+    }
+    let group = rule.list.OrErr(1)?;
+    let count = selector.Count(group);
+    Print("{line} {rule.mode} {count}");
+    for i in 0..<count {
+        Branch(d, f[0], i, n, root, selector.At(group, i).OrErr(1)?)?;
+    }
+    let hit = selector.MatchesAny(d, n, group);
+    return Write(d, f[0], "union -", hit, selector.FindAllAny(d, root, group));
+}
+
+fn Reject(d: edit Document, nodes: view List<Node>, fields: view List<String>) -> Result<(), I64> {
+    let parent = nodes.Get(parse.I64(fields[2])?).OrErr(1)?;
+    let child = nodes.Get(parse.I64(fields[3])?).OrErr(1)?;
+    if fields[1] == "cycle" {
+        AssertEq(dom.AppendChild(edit d, parent, child) == Err(dom.Error.Cycle), true);
+    } else {
+        AssertEq(dom.RemoveChild(edit d, parent, child) == Err(dom.Error.NotChild), true);
+    }
+    return Ok(());
+}
+
+pub fn Run() -> Result<(), I64> with unrestricted {
+    var d = dom.NewDocument();
+    var nodes: List<Node> = [];
+    var rule = Rule("", None, None);
+    var seen = map.New<String, Bool>();
+    var limit = 0;
+    var queries = 0;
+    while true {
+        match console.ReadLine()? {
+            Some(line) => {
+                let f = line.Split(" ");
+                if f.Len() < 2 or f[0].IsEmpty() or seen.Has(f[0]) {
+                    return Err(1);
+                }
+                let op = f[1];
+                if seen.IsEmpty() and op != "parse" and op != "new" {
+                    return Err(1);
+                }
+                edit seen.Set(f[0], true);
+                if op == "compile" or op == "query" or op == "cycle" or op == "unrelated" {
+                    if f.Len() != 4 {
+                        return Err(1);
+                    }
+                    if op == "compile" {
+                        rule = Compile(line, f[2], Decode(f[3])?)?;
+                    } else if op == "query" {
+                        Query(d, nodes, rule, f, line)?;
+                        queries += 1;
+                    } else {
+                        Reject(edit d, nodes, f)?;
+                        Print(line);
+                    }
+                } else {
+                    let arity = htmlcases.Arity(op);
+                    if arity < 0 or f.Len() != arity + 2 {
+                        return Err(1);
+                    }
+                    htmlcases.Execute(edit d, edit nodes, edit limit, f)?;
+                    if nodes.IsEmpty() {
+                        Project(d, edit nodes, limit, line)?;
+                    } else {
+                        Print(line);
+                    }
+                }
+            },
+            None => {
+                return if queries > 0 then Ok(()) else Err(1);
+            }
+        }
+    }
+}

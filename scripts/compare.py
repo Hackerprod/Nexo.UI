@@ -72,11 +72,28 @@ def field(token, kind):
     raise ValueError(token)
 
 
+def input_lines(path):
+    with path.open(newline="") as source:
+        for index, line in enumerate(source, 1):
+            if not line.endswith("\n"):
+                raise SystemExit(f"Catálogo {path.name} truncado en fila {index}")
+            yield line[:-1]
+
+
+def counted(cases, name):
+    count = 0
+    for case in cases:
+        count += 1
+        yield case
+    if not count:
+        raise SystemExit(f"No hay casos de {name}")
+
+
 def catalog(path):
     """La secuencia y el tamaño de las listas se leen de la entrada, no de las salidas."""
     seen = set()
     count = 0
-    for row in path.read_text().splitlines():
+    for row in input_lines(path):
         op, *fields = row.split()
         if op == "items":
             count = 0
@@ -92,7 +109,7 @@ def catalog(path):
 
 def length_catalog(path):
     seen = set()
-    for row in path.read_text().splitlines():
+    for row in input_lines(path):
         case, op, nested, value, source = row.split()
         if (case in seen or op not in ("unit", "length", "with", "literal", "calc")
                 or nested not in ("0", "1") or (nested == "1" and op not in ("with", "calc"))
@@ -106,7 +123,7 @@ def length_catalog(path):
 
 def color_catalog(path):
     seen = set()
-    for row in path.read_text().splitlines():
+    for row in input_lines(path):
         case, op, source = row.split()
         text = "" if source == "_" else bytes.fromhex(source).decode("utf-8")
         if (case in seen or op not in ("bytes", "rgba", "strict", "color")
@@ -131,7 +148,7 @@ def dom_catalog(path):
     seen = set()
     labels = frozenset()
     sets = 0
-    for index, line in enumerate(path.read_text().splitlines(), 1):
+    for index, line in enumerate(input_lines(path), 1):
         fields = line.split()
         try:
             case, op, *args = fields
@@ -210,7 +227,7 @@ HTML_ARGS = {
 def html_catalog(path):
     seen = set()
     version = None
-    for index, line in enumerate(path.read_text().splitlines(), 1):
+    for index, line in enumerate(input_lines(path), 1):
         try:
             case, op, *rest = line.split(" ")
             if not re.fullmatch("[a-zA-Z0-9-]+", case) or case in seen:
@@ -455,6 +472,173 @@ class SelectorTree:
             pending.extend(reversed(children))
 
 
+
+MATCH_ARGS = {
+    **HTML_ARGS, "cycle": ("size", "size"), "unrelated": ("size", "size"),
+    "compile": ({"single", "list", "prelude", "strict"}, "source"), "query": ("size", "size"),
+}
+
+
+def match_catalog(path):
+    seen = set()
+    with path.open(newline="") as source:
+        for line_no, line in enumerate(source, 1):
+            try:
+                if not line.endswith("\n"):
+                    raise ValueError(line)
+                case, op, *args = line[:-1].split(" ")
+                if not re.fullmatch("[a-zA-Z0-9-]+", case) or case in seen:
+                    raise ValueError(case)
+                if not seen and op not in ("new", "parse"):
+                    raise ValueError(op)
+                kinds = MATCH_ARGS[op]
+                if len(args) != len(kinds):
+                    raise ValueError(args)
+                for token, kind in zip(args, kinds):
+                    if kind == "source":
+                        utf8(token)
+                    else:
+                        field(token, kind)
+                seen.add(case)
+            except (KeyError, ValueError):
+                raise SystemExit(f"Catálogo de coincidencias incorrecto en fila {line_no}: {line!r}") from None
+            yield case, op, args
+
+
+class MatchTree:
+    """La topología HTML se recibe al crear el documento. A partir de ahí
+    solo las operaciones del catálogo pueden cambiar sus intervalos."""
+
+    def __init__(self, comparison):
+        self.c = comparison
+        self.tree = HtmlTree()
+        self.rule = None
+        self.queries = self.random = self.hits = 0
+
+    def project(self, row, prefix):
+        tree = self.tree
+        count = int(field(row[len(prefix)], "size"))
+        if not 1 <= count <= tree.limit or len(row) != len(prefix) + 1 + 2 * count:
+            self.c.fail()
+        self.c.check(*prefix, str(count), "0", "-1", *([{"1", "2", "3"}, "size"] * (count - 1)))
+        ancestors = []
+        for i in range(count):
+            node = str(i)
+            start = len(prefix) + 1 + 2 * i
+            kind, parent = row[start:start + 2]
+            if i:
+                while ancestors and ancestors[-1] != parent:
+                    ancestors.pop()
+                if not ancestors or tree.kinds[parent] not in ("0", "1"):
+                    self.c.fail()
+                tree.parents[node] = parent
+                tree.children[parent].append(node)
+            tree.kinds[node] = kind
+            tree.children[node] = []
+            ancestors.append(node)
+        tree.next_id = count
+
+    def reject(self, op, parent, child):
+        tree = self.tree
+        if parent not in tree.children or child not in tree.children or child == "0":
+            self.c.fail()
+        if op == "unrelated":
+            if tree.parents.get(child) == parent:
+                self.c.fail()
+        else:
+            ancestor = parent
+            while ancestor != child:
+                if ancestor not in tree.parents:
+                    self.c.fail()
+                ancestor = tree.parents[ancestor]
+
+    def compile(self, row, prefix, mode, source):
+        self.c.check(*prefix, BIT, BIT if mode in ("list", "prelude") else "-", "size", node="compile")
+        ok, discarded, count = row[4] == "1", row[5] == "1", int(row[6])
+        data = utf8(source).encode()
+        size = len(data.split(b"\0", 1)[0])
+        if (count > size or (not ok and count) or (not size and (ok or discarded))
+                or (ok and not count and not (mode == "prelude" and discarded))
+                or (mode == "single" and count > 1)
+                or (mode in ("list", "prelude") and size and not ok and not discarded)
+                or (mode == "strict" and ok and (len(data) > 65536 or size != len(data)))):
+            self.c.fail()
+        self.rule = (mode, count) if ok else None
+
+    def result(self, case, mode, index, subject, interval):
+        union = index == "union"
+        marker = "union" if union else "branch"
+        number = "-" if union else str(index)
+        self.c.operation = f"query {mode} {marker} {number}"
+        row = self.c.read(case)
+        count = int(field(row[4], "size"))
+        if count > len(interval) or len(row) != count + 5:
+            self.c.fail()
+        self.c.check({case}, marker, number, BIT, "size", *(["size"] * count), node=index)
+        hit, result = row[3] == "1", row[5:]
+        if hit and self.tree.kinds[subject] != "1":
+            self.c.fail()
+        if subject in interval and hit != (subject in result):
+            self.c.fail()
+        previous = -1
+        for node in result:
+            if node not in interval or interval[node] <= previous or self.tree.kinds[node] != "1":
+                self.c.fail()
+            previous = interval[node]
+        return hit, result
+
+    def query(self, case, prefix, subject, root):
+        if self.rule is None or subject not in self.tree.children or root not in self.tree.children:
+            self.c.fail()
+        mode, count = self.rule
+        self.c.check(*prefix, mode, str(count))
+        interval = {}
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            interval[node] = len(interval)
+            stack.extend(reversed(self.tree.children[node]))
+        self.c.width = 128 + len(case) + len(interval) * (1 + len(str(self.tree.next_id)))
+        any_hit, all_nodes = False, set()
+        for index in range(count):
+            hit, found = self.result(case, mode, index, subject, interval)
+            any_hit |= hit
+            all_nodes.update(found)
+        if mode != "single":
+            hit, found = self.result(case, mode, "union", subject, interval)
+            if hit != any_hit or set(found) != all_nodes:
+                self.c.fail()
+        self.queries += 1
+        if case.startswith("random-"):
+            if case != f"random-{self.random}" or not count:
+                self.c.fail()
+            self.random += 1
+            self.hits += any_hit
+
+    def run(self, case, op, args):
+        self.c.operation = op
+        prefix = [{token} for token in (case, op, *args)]
+        size = len(case) + len(op) + sum(map(len, args))
+        # Un par (tipo, padre) por nodo nuevo, acotado por los bytes HTML.
+        self.c.width = 128 + size
+        if op in ("parse", "replace"):
+            self.c.width += (1 + len(args[0]) // 2) * (4 + len(str(size)))
+        row = self.c.read(case)
+        if op == "compile":
+            self.compile(row, prefix, *args)
+        elif op == "query":
+            self.query(case, prefix, *args)
+        elif op in ("cycle", "unrelated"):
+            self.c.check(*prefix)
+            self.reject(op, *args)
+        else:
+            self.tree.prepare(op, args)
+            if self.tree.fresh:
+                self.project(row, prefix)
+            else:
+                self.c.check(*prefix)
+
+
 # Columna desde cero y sustitución en una copia independiente de la fila.
 # Los dos controles de grow parten del mismo elemento sin acumular cambios.
 CONTROLS = {
@@ -490,6 +674,12 @@ CONTROLS = {
     (7, "control-tree", ("list", "P", 0)): [("coeficiente An+B", 4, "2")],
     (7, "control-tree", ("list", "P", 1)): [("argumento presente vacío", 6, "-")],
     (7, "control-scroll", ("prelude", "S", 0)): [("calificador de barra", 12, "2")],
+    (8, "control-menu", 0): [("respuesta puntual", 3, "1"), ("índice de rama", 2, "2"),
+                              ("cantidad de coincidencias", 4, "3"), ("identidad del nodo", 5, "2")],
+    (8, "control-order-match", 0): [("orden de aciertos", slice(5, 7), ["4", "2"]),
+                                    ("acierto duplicado", 6, "2")],
+    (8, "control-menu", "union"): [("unión de ramas", 6, "2")],
+    (8, "control-omitted", "compile"): [("lista publicada vacía", 6, "1")],
 }
 
 
@@ -497,6 +687,8 @@ class Comparison:
     def __init__(self, root, files, controls=False):
         # Leer cada fichero una vez. Las dos salidas se contrastan por
         # separado con la misma fila ya validada de AetherUI.
+        self.root = root
+        self.sample = None
         self.controls = CONTROLS.copy() if controls else {}
         self.width = -1
         self.operation = None
@@ -519,11 +711,13 @@ class Comparison:
         self.row += 1
         self.case = case
         expected = self.expected.readline(self.width)
+        if self.sample is not None:
+            self.sample.append(expected)
         self.a = expected.rstrip("\n")
         lines = {mode: stream.readline(self.width) for mode, stream in self.actual.items()}
         self.rows = {mode: line.rstrip("\n") for mode, line in lines.items()}
         for self.mode, self.b in self.rows.items():
-            if (not self.a or not self.b or (self.stage == 7 and
+            if (not self.a or not self.b or (self.stage >= 7 and
                     (not expected.endswith("\n") or not lines[self.mode].endswith("\n")))):
                 self.fail()
         self.mode, self.b = "run", self.rows["run"]
@@ -575,7 +769,10 @@ class Comparison:
     def start(self, stage, marker):
         self.stage = stage
         self.row = -1
+        self.width = 32
+        self.operation = None
         self.read("cabecera")
+        self.width = -1
         self.check(marker)
 
     def finish(self):
@@ -620,7 +817,9 @@ class Comparison:
 
     def flex(self, cases):
         self.start(2, "@flex")
+        total = 0
         for case, op, count in cases:
+            total += 1
             row = self.read(case)
             if op == "new":
                 self.check(case, op, "basis", "b", "f", "f", "b", "b", "f",
@@ -631,7 +830,7 @@ class Comparison:
                 self.resolution(case, count)
             else:
                 self.check(case, op, "ok", "f")
-        self.report(f"{len(cases)} casos, {self.row} filas idénticas")
+        self.report(f"{total} casos, {self.row} filas idénticas")
 
     def lengths(self, cases):
         self.start(3, "@lengths")
@@ -749,28 +948,47 @@ class Comparison:
         self.report(f"{count} casos, {self.row} filas idénticas")
 
 
+    def matches(self, cases):
+        if self.controls:
+            self.sample = []
+        inputs = []
+        self.start(8, "@matches")
+        tree = MatchTree(self)
+        for case, op, args in cases:
+            try:
+                tree.run(case, op, args)
+                if self.sample is not None:
+                    # Guardar únicamente el pequeño escenario inicial para
+                    # alterar las tres salidas sin releer las series completas.
+                    inputs.append(" ".join([case, op, *args]) + "\n")
+                    if case == "control-omitted-query":
+                        (self.root / "sample-input").write_text("".join(inputs))
+                        (self.root / "sample-output").write_text("".join(self.sample))
+                        self.sample = None
+                    elif len(inputs) > 32:
+                        self.fail()
+            except (KeyError, ValueError, IndexError):
+                self.fail()
+        if not tree.queries:
+            raise SystemExit("No hay consultas de coincidencias")
+        if tree.random:
+            if tree.random != 3200 or not 0 < tree.hits < tree.random:
+                self.fail()
+            self.report(f"{tree.random} consultas aleatorias, {tree.hits} aciertos puntuales")
+        self.report(f"{tree.queries} consultas, {self.row} filas idénticas")
+
+
 def main(root, controls=False):
-    cases = list(catalog(root / "flex-input"))
-    lengths = list(length_catalog(root / "lengths-input"))
-    colors = list(color_catalog(root / "colors-input"))
-    dom = list(dom_catalog(root / "dom-input"))
-    if not dom:
-        raise SystemExit("No hay casos DOM")
-    if not cases:
-        raise SystemExit("No hay casos Flex")
-    if not lengths:
-        raise SystemExit("No hay casos de longitudes")
-    if not colors:
-        raise SystemExit("No hay casos de colores")
     with ExitStack() as files:
         comparison = Comparison(root, files, controls)
         comparison.geometry()
-        comparison.flex(cases)
-        comparison.lengths(lengths)
-        comparison.colors(colors)
-        comparison.dom(dom)
+        comparison.flex(counted(catalog(root / "flex-input"), "Flex"))
+        comparison.lengths(counted(length_catalog(root / "lengths-input"), "longitudes"))
+        comparison.colors(counted(color_catalog(root / "colors-input"), "colores"))
+        comparison.dom(counted(dom_catalog(root / "dom-input"), "DOM"))
         comparison.html(html_catalog(root / "html-input"))
         comparison.selectors(selector_catalog(root / "selectors-input"))
+        comparison.matches(match_catalog(root / "matches-input"))
         comparison.finish()
 
 

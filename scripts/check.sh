@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if (( $# > 1 )) || [[ $# == 1 && $1 != --stress && $1 != --both ]]; then
+    echo "Uso: bash scripts/check.sh [--stress | --both]" >&2
+    exit 2
+fi
 ref=${AETHER:-../AetherUI}
 native="$ref/native"
 build=$(mktemp -d "${TMPDIR:-$PWD}/.parity.XXXXXX")
@@ -16,36 +20,16 @@ done
 for test in TestKeyCollision entities.TestReferenceBounds tokens.TestTokenLimits; do
     grep -F 'bien' "$build/nexo-tests" | grep -Fq "dom.html.$test"
 done
-for test in tokens.TestSelectorTokens parser.TestSelectorRollback parser.TestSelectorRecovery; do
+for test in tokens.TestSelectorTokens parser.TestSelectorRollback parser.TestSelectorRecovery \
+            conditions.TestMatchOrdinals evaluation.TestMatchColumns evaluation.TestMatchHasBoundary; do
     grep -F 'bien' "$build/nexo-tests" | grep -Fq "selector.$test"
 done
 nexo fmt . --check
-python3 scripts/flex_cases.py "$@" > "$build/flex-input"
-python3 scripts/length_cases.py "$@" > "$build/lengths-input"
-python3 scripts/color_cases.py "$@" > "$build/colors-input"
-python3 scripts/dom_cases.py "$@" > "$build/dom-input"
-python3 scripts/html_cases.py --aether "$ref" "$@" > "$build/html-input"
-python3 scripts/selector_cases.py --aether "$ref" "$@" > "$build/selectors-input"
-{
-    cat "$build/flex-input"
-    echo "@lengths"
-    cat "$build/lengths-input"
-    echo "@colors"
-    cat "$build/colors-input"
-    echo "@dom"
-    cat "$build/dom-input"
-    echo "@html"
-    cat "$build/html-input"
-    echo "@selectors"
-    cat "$build/selectors-input"
-} > "$build/input"
 (
     cd tests
     nexo lock --check
     nexo check
-    nexo run --no-hot main.n -- "$@" < "$build/input" > "$build/run"
     nexo build -o "$build/compiled"
-    "$build/compiled" "$@" < "$build/input" > "$build/build"
 )
 
 cxx=("${CXX:-g++}" -std=c++20 -I"$native/include" -I"$native/src" -I"$native/src/style_runtime"
@@ -75,7 +59,7 @@ done
 "${cxx[@]}" -Wl,--gc-sections tests/color_reference.cpp \
     "${color_objects[@]}" -o "$build/colors"
 "${cxx[@]}" tests/length_reference.cpp "$build/css_length.o" -o "$build/lengths"
-# Compartir las cinco unidades de DOM entre los originales y ambos adaptadores.
+# Compartir las cinco unidades de DOM entre los originales y los tres adaptadores.
 dom_objects=()
 for source in abi/aether_abi dom/document_node dom/element_node dom/node dom/html_parser; do
     object="$build/${source##*/}.o"
@@ -97,10 +81,12 @@ for stage in dom html; do
     "${cxx[@]}" -Wl,--gc-sections "tests/${stage}_reference.cpp" \
         "${dom_objects[@]}" -o "$build/$stage"
 done
-# Un solo analizador de selectores para el adaptador y los diez originales.
+# Un solo analizador y evaluador para los dos adaptadores y los originales.
 # Los de preámbulos y H5 reutilizan unidades de CSS, color y DOM.
 for source in style_runtime/{selector_parser,selector_matcher,style_source_compiler,rule_index,media_condition} css/linear_gradient; do
-    "${cxx[@]}" -c "$native/src/$source.cpp" -o "$build/${source##*/}.o"
+    options=()
+    if [[ $source == style_runtime/selector_matcher ]]; then options=(-O1); fi
+    "${cxx[@]}" "${options[@]}" -c "$native/src/$source.cpp" -o "$build/${source##*/}.o"
 done
 parser="$build/selector_parser.o"
 "${cxx[@]}" -Wl,--gc-sections tests/selector_reference.cpp "$parser" -o "$build/selectors"
@@ -114,7 +100,7 @@ check_selector_original() {
     if [[ $test == h5_core_tests ]]; then
         grep -Eq "^H5 core checks=$checks " "$build/$test.log"
     else
-        grep -Eq "(CHECKS=$checks FAILURES=0| $checks checks, 0 failures)( |$)" "$build/$test.log"
+        grep -Eq "(CHECKS=$checks FAILURES=0| $checks checks, 0 failures)([ ;]|$)" "$build/$test.log"
     fi
     if [[ $test == test_pseudo_name_parser ]]; then
         grep -Eq 'MODE=full$' "$build/$test.log"
@@ -134,55 +120,99 @@ check_selector_original "$native/tests/test_selector_list_rule.cpp" 962 "${share
     "$build"/{style_source_compiler,rule_index,linear_gradient,color_rgba,aether_abi}.o
 check_selector_original "$ref/tests/isolated_capture/h5_core_tests.cpp" 48 "${shared[@]}"
 
-{
-    echo "@geometry"
-    "$build/geometry"
-    echo "@flex"
-    "$build/flex" < "$build/flex-input"
-    echo "@lengths"
-    "$build/lengths" < "$build/lengths-input"
-    echo "@colors"
-    "$build/colors" < "$build/colors-input"
-    echo "@dom"
-    "$build/dom" < "$build/dom-input"
-    echo "@html"
-    "$build/html" < "$build/html-input"
-    echo "@selectors"
-    "$build/selectors" < "$build/selectors-input"
-} > "$build/expected"
-
-# Exigir los recuentos acumulados por serie además de comprobar cada fila.
-flex_rows=4369
-length_rows=3415
-color_rows=7360
-dom_rows=4585
-html_cases=2522
-html_rows=13092
-selector_cases=7047
-selector_rows=88784
-if [[ ${1:-} == --stress ]]; then
-    flex_rows=89795
-    length_rows=21415
-    color_rows=34351
-    dom_rows=13674
-    html_cases=5532
-    html_rows=42468
-    selector_cases=10253
-    selector_rows=264430
-fi
-test "$(wc -l < "$build/html-input")" -eq "$html_cases"
-test "$(wc -l < "$build/selectors-input")" -eq "$selector_cases"
-awk -v selectors="$selector_rows" -v html="$html_rows" -v flex="$flex_rows" -v lengths="$length_rows" -v colors="$color_rows" -v dom="$dom_rows" '
-    /^@/ { section = $1; next }
-    { count[section]++ }
-    END {
-        if (count["@geometry"] != 8390 || count["@flex"] != flex || count["@lengths"] != lengths ||
-            count["@colors"] != colors || count["@dom"] != dom || count["@html"] != html ||
-            count["@selectors"] != selectors) {
-            print "Revisar recuentos de geometría, Flex, longitudes, colores, DOM, HTML y selectores" > "/dev/stderr"
-            exit 1
-        }
-    }
-' "$build/expected"
-python3 scripts/compare.py "$build" --controls
+matcher="$build/selector_matcher.o"
+"${cxx[@]}" -Wl,--gc-sections tests/match_reference.cpp "$parser" "$matcher" \
+    "${dom_objects[@]}" -o "$build/matches"
+check_selector_original "$native/tests/test_selector_attribute_case.cpp" 9305 "$matcher"
+check_selector_original "$native/tests/test_selector_attribute_values.cpp" 68906 "$matcher"
+check_selector_original "$native/tests/test_selector_dom_boundary.cpp" 50 "$matcher"
+check_selector_original "$native/tests/test_selector_ancestor_ids.cpp" 474 "$matcher"
+for test in selector_adjacent_cache selector_nth_cache; do
+    check_selector_original "$native/tests/test_$test.cpp" '[1-9][0-9]*' -O1 "$matcher"
+done
+check_selector_original "$native/tests/test_class_token_consumers.cpp" '[1-9][0-9]*' \
+    "$matcher" "$build/element_node.o"
+grep -Eq '[1-9][0-9]* locale pairs' "$build/test_class_token_consumers.log"
 python3 scripts/examples.py
+
+# Tiempo de pared y pico residente de cada consumidor completo, incluida
+# su E/S pero fuera de la generación, la compilación y la comparación.
+measure_consumer() {
+    python3 -c '
+import resource, subprocess, sys, time
+start = time.monotonic()
+subprocess.run(sys.argv[2:], check=True)
+elapsed = time.monotonic() - start
+peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+print(f"Consumidor {sys.argv[1]} {elapsed:.3f} s, {peak} KiB", file=sys.stderr)
+' "$@"
+}
+
+run_series() {
+    local name=$1 dir="$build/$1" part mode stage
+    shift
+    echo "Serie $name"
+    mkdir "$dir"
+    python3 scripts/flex_cases.py "$@" > "$dir/flex-input"
+    python3 scripts/length_cases.py "$@" > "$dir/lengths-input"
+    python3 scripts/color_cases.py "$@" > "$dir/colors-input"
+    python3 scripts/dom_cases.py "$@" > "$dir/dom-input"
+    python3 scripts/html_cases.py --aether "$ref" "$@" > "$dir/html-input"
+    python3 scripts/selector_cases.py --aether "$ref" "$@" > "$dir/selectors-input"
+    python3 scripts/match_cases.py --aether "$ref" "$@" > "$dir/matches-input"
+    {
+        cat "$dir/flex-input"
+        for part in lengths colors dom html selectors matches; do
+            echo "@$part"
+            cat "$dir/$part-input"
+        done
+    } > "$dir/input"
+    {
+        echo "@geometry"
+        "$build/geometry"
+        for part in flex lengths colors dom html selectors matches; do
+            echo "@$part"
+            "$build/$part" < "$dir/$part-input"
+        done
+    } > "$dir/expected"
+    (
+        cd tests
+        measure_consumer "$name run" nexo run --no-hot main.n -- "$@" < "$dir/input" > "$dir/run"
+        measure_consumer "$name build" "$build/compiled" "$@" < "$dir/input" > "$dir/build"
+    )
+    python3 scripts/compare.py "$dir" --controls | tee "$dir/comparison"
+    test "$(grep -c '^Control negativo correcto ' "$dir/comparison")" -eq 45
+    python3 -B scripts/match_negative.py "$dir"
+
+    # El comparador ya ha leído cada fila. Exigir sus recuentos por modo.
+    local rows=(0 8390 4369 3415 7360 4585 13092 88784 10338)
+    local html_cases=2522 selector_cases=7047 queries=2235
+    if [[ $name == ampliada ]]; then
+        rows=(0 8390 89795 21415 34351 13674 42468 264430 30038)
+        html_cases=5532
+        selector_cases=10253
+        queries=5435
+    fi
+    for mode in run build; do
+        for stage in {1..8}; do
+            grep -Eq "^etapa $stage, $mode, ([0-9]+ (casos|consultas), )?${rows[stage]} filas idénticas$" "$dir/comparison"
+        done
+        grep -Fqx "etapa 6, $mode, $html_cases casos, ${rows[6]} filas idénticas" "$dir/comparison"
+        grep -Fqx "etapa 7, $mode, $selector_cases casos, ${rows[7]} filas idénticas" "$dir/comparison"
+        grep -Fqx "etapa 8, $mode, $queries consultas, ${rows[8]} filas idénticas" "$dir/comparison"
+        if [[ $name == ampliada ]]; then
+            grep -Fq "etapa 8, $mode, 3200 consultas aleatorias," "$dir/comparison"
+        fi
+    done
+    local digest
+    for part in input expected run build; do
+        digest=$(sha256sum "$dir/$part")
+        echo "SHA-256 $name $part ${digest%% *}"
+    done
+}
+
+case ${1:-} in
+    --both) run_series habitual; run_series ampliada --stress ;;
+    --stress) run_series ampliada --stress ;;
+    *) run_series habitual ;;
+esac

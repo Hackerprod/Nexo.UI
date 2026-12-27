@@ -1,0 +1,120 @@
+// Índices locales en preorden. Realizar el trabajo de navegación una vez,
+// independientemente de cuántas ramas o argumentos comparta la consulta.
+use package.dom;
+use std.map;
+use std.shared.Shared;
+
+pub struct Row {
+    pub Node: dom.Node;
+    pub Kind: dom.Kind;
+    pub Depth: I64;
+    pub Parent: I64;
+    pub Previous: I64;
+    pub Ordinal: I64;
+    pub Root: Bool;
+    pub Empty: Bool;
+    pub Last: Bool;
+    pub FirstOfType: Bool;
+    lastChild: I64;
+}
+
+pub struct Tree {
+    pub Rows: List<Row>;
+    pub Begin: I64;
+    pub End: I64;
+}
+
+pub fn Single(d: view dom.Document, n: view dom.Node) -> Row with no_alloc, no_io {
+    return Row(n, dom.NodeKind(d, n).Or(dom.Kind.Document), 0, -1, -1, 1, true, true, true, true, -1);
+}
+
+@derive(PartialEq, Hash)
+struct TypeKey {
+    parent: I64;
+    name: Shared<String>;
+}
+
+fn Attach(d: view dom.Document, rows: edit List<Row>, row: edit Row, parent: view I64, types: edit Map<TypeKey, Bool>, byType: view Bool) {
+    row.Parent = parent;
+    row.Depth = rows[parent].Depth + 1;
+    row.Root = rows[parent].Kind == dom.Kind.Document;
+    if row.Kind == dom.Kind.Text {
+        match dom.TextContent(d, row.Node) {
+            Some(content) => {
+                if not content.Value.IsEmpty() {
+                    rows[parent].Empty = false;
+                }
+            },
+            None => {}
+        }
+    }
+    if row.Kind != dom.Kind.Element {
+        return;
+    }
+    rows[parent].Empty = false;
+    let previous = rows[parent].lastChild;
+    row.Previous = previous;
+    if previous >= 0 {
+        rows[previous].Last = false;
+        row.Ordinal = rows[previous].Ordinal + 1;
+    }
+    rows[parent].lastChild = rows.Len();
+    if byType {
+        match dom.TagName(d, row.Node) {
+            Some(tag) => {
+                let key = TypeKey(parent, tag);
+                row.FirstOfType = not types.Has(key);
+                if row.FirstOfType {
+                    edit types.Set(key, true);
+                }
+            },
+            None => {}
+        }
+    }
+}
+
+struct Visit {
+    node: dom.Node;
+    parent: I64;
+}
+
+pub fn Prepare(d: view dom.Document, focus: view dom.Node, byType: view Bool) -> Tree with no_io {
+    var root = focus;
+    while true {
+        match dom.Parent(d, root) {
+            Some(parent) => {
+                root = parent;
+            },
+            None => {
+                break;
+            }
+        }
+    }
+    var types = map.New<TypeKey, Bool>();
+    var rows: List<Row> = [];
+    var begin = 0;
+    var stack = [Visit(root, -1)];
+    while not stack.IsEmpty() {
+        let visit = (edit stack.Pop()).Or(Visit(root, -1));
+        let index = rows.Len();
+        if visit.node == focus {
+            begin = index;
+        }
+        var row = Single(d, visit.node);
+        if visit.parent >= 0 {
+            Attach(d, edit rows, edit row, visit.parent, edit types, byType);
+        }
+        edit rows.Push(row);
+        var i = dom.ChildCount(d, visit.node);
+        while i > 0 {
+            i -= 1;
+            let child = dom.Child(d, visit.node, i).Or(root);
+            edit stack.Push(Visit(child, index));
+        }
+    }
+    var end = begin + 1;
+    while end < rows.Len() and rows[end].Depth > rows[begin].Depth {
+        end += 1;
+    }
+    return Tree(move rows, begin, end);
+}

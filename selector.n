@@ -7,6 +7,11 @@ mod policy;
 mod attribute;
 mod pseudo;
 mod parser;
+mod values;
+mod tree;
+mod conditions;
+mod evaluation;
+use package.dom;
 use std.shared.Shared;
 use data.{Logic, Term, Store, Mode};
 
@@ -299,4 +304,24 @@ pub fn CompileStrictProfile(source: view String) -> Option<SelectorList> with no
 
 pub fn ProfileSupported(source: view String) -> Bool with no_io {
     return CompileStrictProfile(source).IsSome();
+}
+
+// El destino de un pseudo-elemento se consulta aparte con Info. Aquí solo
+// se evalúa su anfitrión, sin fabricar nodos ni retener datos del documento.
+pub fn Matches(d: view dom.Document, n: view dom.Node, s: view Selector) -> Bool with no_io {
+    return evaluation.Matches(d, n, s.store.Value, s.index, false);
+}
+
+pub fn MatchesAny(d: view dom.Document, n: view dom.Node, list: view SelectorList) -> Bool with no_io {
+    return evaluation.Matches(d, n, list.store.Value, list.group, true);
+}
+
+// El intervalo incluye root. Las condiciones se evalúan sobre la componente
+// entera, incluso si el primer paso queda fuera de ese intervalo.
+pub fn FindAll(d: view dom.Document, root: view dom.Node, s: view Selector) -> List<dom.Node> with no_io {
+    return evaluation.Find(d, root, s.store.Value, s.index, false);
+}
+
+pub fn FindAllAny(d: view dom.Document, root: view dom.Node, list: view SelectorList) -> List<dom.Node> with no_io {
+    return evaluation.Find(d, root, list.store.Value, list.group, true);
 }

@@ -264,6 +264,9 @@ pub fn Run() -> Result<(), I64> with unrestricted {
     while true {
         match console.ReadLine()? {
             Some(line) => {
+                if line == "@matches" {
+                    return if seen.IsEmpty() then Err(1) else Ok(());
+                }
                 let fields = line.Split(" ");
                 if fields.Len() != 2 or fields[0].IsEmpty() or fields[1].IsEmpty() or seen.Has(fields[0]) {
                     return Err(1);
@@ -272,7 +275,7 @@ pub fn Run() -> Result<(), I64> with unrestricted {
                 Case(fields[0], Decode(fields[1])?)?;
             },
             None => {
-                return if seen.IsEmpty() then Err(1) else Ok(());
+                return Err(1);
             }
         }
     }

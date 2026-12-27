@@ -1,0 +1,300 @@
+use package.dom;
+use super.{Combinator, tree, conditions, parser};
+use super.data.{Logic, Store, Term, Mode};
+use super.tree.Row;
+use std.core;
+
+// Bajar únicamente por las referencias alcanzables. Un nodo del plan se
+// expande antes que sus hijos y se suelta como parte de una lista plana.
+enum Op {
+    Group(I64),
+    Branch(I64),
+    Never,
+    Local(I64, I64),
+    Either,
+    Follow(Combinator),
+    Require(Logic)
+}
+
+struct Expr {
+    op: Op;
+    left: I64;
+    right: I64;
+    columns: I64;
+}
+
+struct Plan {
+    nodes: List<Expr>;
+    byType: Bool;
+}
+
+fn Leaf(op: view Op) -> Expr {
+    return Expr(op, -1, -1, 1);
+}
+
+// La izquierda queda libre para continuar la cadena. La derecha lleva un
+// argumento o una rama pendiente, o el nuevo compuesto de una relación.
+fn Fork(nodes: edit List<Expr>, index: view I64, op: view Op, right: view Op) -> I64 {
+    let left = nodes.Len();
+    nodes[index] = Expr(op, left, left + 1, 1);
+    edit nodes.Push(Leaf(Op.Never));
+    edit nodes.Push(Leaf(right));
+    return left;
+}
+
+fn Branch(store: view Store, record: view I64, index: view I64, nodes: edit List<Expr>, byType: edit Bool) {
+    var at = index;
+    for step in 0..<store.Records[record].Steps.Len() {
+        let relation = store.Records[record].Steps[step].Relation;
+        var local = at;
+        if relation != Combinator.End {
+            at = Fork(edit nodes, at, Op.Follow(relation), Op.Never);
+            local = at + 1;
+        }
+        for term in store.Records[record].Steps[step].Pseudos {
+            match term {
+                Term.Logical(kind, group) => {
+                    local = Fork(edit nodes, local, Op.Require(kind), Op.Group(group));
+                },
+                Term.FirstOfType => {
+                    byType = true;
+                },
+                _ => {}
+            }
+        }
+        nodes[local].op = Op.Local(record, step);
+    }
+}
+
+fn Build(store: view Store, index: view I64, group: view Bool) -> Plan {
+    var nodes = [Leaf(if group then Op.Group(index) else Op.Branch(index))];
+    var byType = false;
+    var i = 0;
+    while i < nodes.Len() {
+        let op = nodes[i].op;
+        match op {
+            Op.Group(g) => {
+                var at = i;
+                nodes[at].op = Op.Never;
+                let count = store.Groups[g].Len();
+                for k in 0..<count {
+                    let record = store.Groups[g][k];
+                    if k + 1 == count {
+                        Branch(store, record, at, edit nodes, edit byType);
+                    } else {
+                        at = Fork(edit nodes, at, Op.Either, Op.Branch(record));
+                    }
+                }
+            },
+            Op.Branch(record) => {
+                Branch(store, record, i, edit nodes, edit byType);
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    // Orden inverso. Ambos hijos tienen índice mayor. Una columna extra
+    // solo en un empate, que exige al menos duplicar el número de hojas.
+    while i > 0 {
+        i -= 1;
+        if nodes[i].left >= 0 {
+            let a = nodes[nodes[i].left].columns;
+            let b = nodes[nodes[i].right].columns;
+            nodes[i].columns = if a == b then a + 1 else if a > b then a else b;
+        }
+    }
+    return Plan(move nodes, byType);
+}
+
+// Cada celda es la profundidad máxima de un inicio que llega hasta esa
+// fila. -1 significa que no hay camino. Para una relación transitiva,
+// propagar primero máximos inclusivos por los antepasados o hermanos.
+fn Follow(rows: view List<Row>, relation: view Combinator, left: edit List<I64>, right: view List<I64>) with no_alloc, no_io {
+    let sibling = relation == Combinator.GeneralSibling or relation == Combinator.AdjacentSibling;
+    if relation == Combinator.Descendant or relation == Combinator.GeneralSibling {
+        for i in 0..<rows.Len() {
+            let prev = if sibling then rows[i].Previous else rows[i].Parent;
+            if prev >= 0 and left[prev] > left[i] {
+                left[i] = left[prev];
+            }
+        }
+    }
+    // El predecesor siempre precede en preorden. Al ir hacia atrás se
+    // puede leer su marca sin que el filtro del nuevo paso la haya pisado.
+    var i = rows.Len();
+    while i > 0 {
+        i -= 1;
+        let prev = if sibling then rows[i].Previous else rows[i].Parent;
+        left[i] = if right[i] >= 0 and prev >= 0 then left[prev] else -1;
+    }
+}
+
+fn Has(rows: view List<Row>, marks: edit List<I64>) with no_alloc, no_io {
+    var i = rows.Len();
+    while i > 0 {
+        i -= 1;
+        let parent = rows[i].Parent;
+        // Transmitir también a través de nodos de texto y comentarios.
+        if parent >= 0 and marks[i] > marks[parent] {
+            marks[parent] = marks[i];
+        }
+        // Los ancestros estrictos del inicio también lo son del final.
+        // Por ello el inicio está bajo la fila si la supera en profundidad.
+        marks[i] = if marks[i] > rows[i].Depth then rows[i].Depth else -1;
+    }
+}
+
+fn Combine(rows: view List<Row>, op: view Op, left: edit List<I64>, right: edit List<I64>) with no_alloc, no_io {
+    match op {
+        Op.Follow(relation) => {
+            Follow(rows, relation, edit left, right);
+        },
+        Op.Either => {
+            for i in 0..<rows.Len() {
+                if right[i] > left[i] {
+                    left[i] = right[i];
+                }
+            }
+        },
+        Op.Require(kind) => {
+            if kind == Logic.Has {
+                Has(rows, edit right);
+            }
+            // Una condición local conserva la profundidad del sujeto de la
+            // izquierda. El inicio de su argumento nunca escapa al exterior.
+            let negate = kind == Logic.Not;
+            for i in 0..<rows.Len() {
+                if (right[i] >= 0) == negate {
+                    left[i] = -1;
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+struct Job {
+    index: I64;
+    slot: I64;
+    reduce: Bool;
+}
+
+fn Evaluate(d: view dom.Document, rows: view List<Row>, store: view Store, nodes: view List<Expr>) -> List<I64> {
+    var columns: List<List<I64>> = [];
+    for i in 0..<nodes[0].columns {
+        edit columns.Push(core.FillList(-1, rows.Len()));
+    }
+    var stack = [Job(0, 0, false)];
+    while not stack.IsEmpty() {
+        let job = (edit stack.Pop()).Or(Job(0, 0, false));
+        let expr = nodes[job.index];
+        let slot = job.slot;
+        if expr.left < 0 {
+            match expr.op {
+                Op.Local(record, step) => {
+                    conditions.Fill(d, rows, store.Records[record].Steps[step], edit columns[slot]);
+                },
+                _ => {
+                    for i in 0..<rows.Len() {
+                        columns[slot][i] = -1;
+                    }
+                }
+            }
+            continue;
+        }
+        let reverse = nodes[expr.right].columns > nodes[expr.left].columns;
+        if not job.reduce {
+            // El hijo más exigente termina primero y deja una sola columna
+            // ocupada mientras se procesa el otro en las ranuras siguientes.
+            edit stack.Push(Job(job.index, slot, true));
+            edit stack.Push(Job(if reverse then expr.left else expr.right, slot + 1, false));
+            edit stack.Push(Job(if reverse then expr.right else expr.left, slot, false));
+        } else {
+            if reverse {
+                Swap(edit columns, slot, slot + 1);
+            }
+            var right = Replace(edit columns[slot + 1], []);
+            Combine(rows, expr.op, edit columns[slot], edit right);
+            columns[slot + 1] = move right;
+        }
+    }
+    return Replace(edit columns[0], []);
+}
+
+fn Direct(d: view dom.Document, row: view Row, store: view Store, index: view I64, group: view Bool) -> Option<Bool> {
+    let count = if group then store.Groups[index].Len() else 1;
+    for i in 0..<count {
+        let r = if group then store.Groups[index][i] else index;
+        if store.Records[r].Steps.Len() != 1 or not conditions.Simple(store.Records[r].Steps[0]) {
+            return None;
+        }
+        if conditions.Point(d, row, store.Records[r].Steps[0]) {
+            return Some(true);
+        }
+    }
+    return Some(false);
+}
+
+pub fn Matches(d: view dom.Document, n: view dom.Node, store: view Store, index: view I64, group: view Bool) -> Bool with no_io {
+    if not dom.IsValid(d, n) {
+        return false;
+    }
+    let row = tree.Single(d, n);
+    if row.Kind != dom.Kind.Element {
+        return false;
+    }
+    match Direct(d, row, store, index, group) {
+        Some(result) => {
+            return result;
+        },
+        None => {}
+    }
+    let plan = Build(store, index, group);
+    let component = tree.Prepare(d, n, plan.byType);
+    let marks = Evaluate(d, component.Rows, store, plan.nodes);
+    return marks[component.Begin] >= 0;
+}
+
+pub fn Find(d: view dom.Document, n: view dom.Node, store: view Store, index: view I64, group: view Bool) -> List<dom.Node> with no_io {
+    var result: List<dom.Node> = [];
+    if not dom.IsValid(d, n) or (group and store.Groups[index].IsEmpty()) {
+        return move result;
+    }
+    let plan = Build(store, index, group);
+    let component = tree.Prepare(d, n, plan.byType);
+    let marks = Evaluate(d, component.Rows, store, plan.nodes);
+    for i in component.Begin..<component.End {
+        if marks[i] >= 0 {
+            edit result.Push(component.Rows[i].Node);
+        }
+    }
+    return move result;
+}
+
+fn TestMatchColumns() {
+    // Una alternativa pequeña en cada nivel, y una rama exterior aparte.
+    let prefix = ":is(.missing,".Repeat(512);
+    let end = ")".Repeat(512);
+    var store = Store([], []);
+    var discarded = false;
+    AssertEq(parser.Parse("a,{prefix}b{end}", Mode.List, edit store, edit discarded), true);
+    AssertEq(discarded, false);
+    let full = Build(store, 0, true);
+    AssertEq(full.nodes[0].columns, 2);
+    let first = Build(store, store.Groups[0][0], false);
+    AssertEq(first.nodes.Len(), 1);
+    AssertEq(first.nodes[0].columns, 1);
+}
+
+fn TestMatchHasBoundary() {
+    let d = dom.ParseHtml("<body><section id='anchor'><i></i></section></body>");
+    let n = dom.ElementById(d, "anchor").Or(dom.Root(d));
+    let source = ":has(section > i),:has(body i),:has(i),:has(:is(body i)),:has(:where(section > i))";
+    var store = Store([], []);
+    var discarded = false;
+    AssertEq(parser.Parse(source, Mode.List, edit store, edit discarded), true);
+    AssertEq(store.Groups[0].Len(), 5);
+    for i in 0..<5 {
+        AssertEq(Matches(d, n, store, store.Groups[0][i], false), i >= 2);
+    }
+}
