@@ -185,13 +185,13 @@ run_series() {
     python3 -B scripts/match_negative.py "$dir"
 
     # El comparador ya ha leído cada fila. Exigir sus recuentos por modo.
-    local rows=(0 8390 4369 3415 7360 4585 13092 88784 10338)
-    local html_cases=2522 selector_cases=7047 queries=2235
+    local rows=(0 8390 4369 3415 7360 4585 13092 88784 10368)
+    local html_cases=2522 selector_cases=7047 queries=2248
     if [[ $name == ampliada ]]; then
-        rows=(0 8390 89795 21415 34351 13674 42468 264430 30038)
+        rows=(0 8390 89795 21415 34351 13674 42468 264430 30068)
         html_cases=5532
         selector_cases=10253
-        queries=5435
+        queries=5448
     fi
     for mode in run build; do
         for stage in {1..8}; do
